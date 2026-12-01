@@ -3,7 +3,7 @@ package com.apon.areaminer;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -60,30 +60,30 @@ public class AreaMinerClient implements ClientModInitializer {
 		ClientTickEvents.END_CLIENT_TICK.register(AreaMinerClient::onTick);
 
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) ->
-			dispatcher.register(ClientCommandManager.literal("amine")
-				.then(ClientCommandManager.literal("pos1")
+			dispatcher.register(ClientCommands.literal("amine")
+				.then(ClientCommands.literal("pos1")
 					.executes(c -> setPos(true, null))
 					.then(coords(true)))
-				.then(ClientCommandManager.literal("pos2")
+				.then(ClientCommands.literal("pos2")
 					.executes(c -> setPos(false, null))
 					.then(coords(false)))
-				.then(ClientCommandManager.literal("start").executes(c -> start()))
-				.then(ClientCommandManager.literal("stop").executes(c -> {
+				.then(ClientCommands.literal("start").executes(c -> start()))
+				.then(ClientCommands.literal("stop").executes(c -> {
 					stop("Stopped.");
 					return 1;
 				}))
-				.then(ClientCommandManager.literal("status").executes(c -> status()))
-				.then(ClientCommandManager.literal("look").executes(c -> {
+				.then(ClientCommands.literal("status").executes(c -> status()))
+				.then(ClientCommands.literal("look").executes(c -> {
 					lookAt = !lookAt;
 					msg("Auto-aim: " + (lookAt ? "ON" : "OFF"));
 					return 1;
 				}))
-				.then(ClientCommandManager.literal("walk").executes(c -> {
+				.then(ClientCommands.literal("walk").executes(c -> {
 					walkEnabled = !walkEnabled;
 					msg("Auto-walk: " + (walkEnabled ? "ON" : "OFF"));
 					return 1;
 				}))
-				.then(ClientCommandManager.literal("clear").executes(c -> {
+				.then(ClientCommands.literal("clear").executes(c -> {
 					stop(null);
 					pos1 = null;
 					pos2 = null;
@@ -94,9 +94,9 @@ public class AreaMinerClient implements ClientModInitializer {
 	}
 
 	private static RequiredArgumentBuilder<FabricClientCommandSource, Integer> coords(boolean first) {
-		return ClientCommandManager.argument("x", IntegerArgumentType.integer())
-			.then(ClientCommandManager.argument("y", IntegerArgumentType.integer())
-				.then(ClientCommandManager.argument("z", IntegerArgumentType.integer())
+		return ClientCommands.argument("x", IntegerArgumentType.integer())
+			.then(ClientCommands.argument("y", IntegerArgumentType.integer())
+				.then(ClientCommands.argument("z", IntegerArgumentType.integer())
 					.executes(c -> setPos(first, new BlockPos(
 						IntegerArgumentType.getInteger(c, "x"),
 						IntegerArgumentType.getInteger(c, "y"),
@@ -242,7 +242,7 @@ public class AreaMinerClient implements ClientModInitializer {
 				if (!walkEnabled) {
 					if (anyRemaining(lv)) {
 						idle = 20;
-						p.displayClientMessage(Component.literal("No block in reach - move to another spot"), true);
+						p.sendOverlayMessage(Component.literal("No block in reach - move to another spot"));
 					} else {
 						stop("Done! The area is clear.");
 					}
@@ -498,6 +498,6 @@ public class AreaMinerClient implements ClientModInitializer {
 
 	private static void msg(String text) {
 		LocalPlayer p = Minecraft.getInstance().player;
-		if (p != null) p.displayClientMessage(Component.literal("[AutoMiner] " + text), false);
+		if (p != null) p.sendSystemMessage(Component.literal("[AutoMiner] " + text));
 	}
-              }
+				  }
