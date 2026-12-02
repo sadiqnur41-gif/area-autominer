@@ -26,14 +26,19 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Area AutoMiner (client-side) - walks on the floor and mines a box, bottom layer first.
+ * Area AutoMiner (client-side) - mines a box column by column, bottom to top.
  *
- * Setup: stand on the FLOOR of your area (feet at the bottom layer), run
+ * Setup: stand on the FLOOR of your area, in the corner where you want to start, run
  *   /amine pos1            (corner 1 = where you stand, bottom)
- * then walk to the far corner at the TOP height and run
+ * then go to the far corner at the TOP height and run
  *   /amine pos2
  * (or give coordinates: /amine pos2 x y z). The lowest Y of the two corners is the
  * floor-standing level; the floor must be the solid layer right below it.
+ * Then stand in your starting corner (on the floor) and run /amine start.
+ *
+ * Order: it starts at the corner nearest to you, mines one full vertical column
+ * (bottom to top), then the next column beside it, along the long side of the area.
+ * At the end of a row it moves to the next row and comes back (snake pattern).
  *
  * Commands: /amine start | stop | status | look | walk | clear
  */
@@ -51,9 +56,12 @@ public class AreaMinerClient implements ClientModInitializer {
 
 	private static BlockPos target = null;
 	private static List<BlockPos> path = new ArrayList<>();
+	private static final List<int[]> order = new ArrayList<>();
+	private static int orderIdx = 0;
+	private static int sweeps = 0;
+	private static int plans = 0;
 	private static int stuckTicks = 0;
 	private static int failedWalks = 0;
-	private static int idle = 0;
 
 	@Override
 	public void onInitializeClient() {
@@ -141,14 +149,41 @@ public class AreaMinerClient implements ClientModInitializer {
 			msg("You are outside the selected area. Stand inside it and try again.");
 			return 0;
 		}
+		buildOrder(feet);
 		running = true;
 		target = null;
 		path = new ArrayList<>();
+		orderIdx = 0;
+		sweeps = 0;
+		plans = 0;
 		stuckTicks = 0;
 		failedWalks = 0;
-		idle = 0;
-		msg("Mining started (" + vol + " blocks). /amine stop to stop.");
+		msg("Mining started (" + vol + " blocks, " + order.size() + " columns). /amine stop to stop.");
 		return 1;
+	}
+
+	/** Snake order of columns, starting at the corner nearest to the player. */
+	private static void buildOrder(BlockPos feet) {
+		order.clear();
+		boolean alongX = sizeX() >= sizeZ(); // rows run along the longer side
+		int a0 = alongX ? minX() : minZ();
+		int a1 = alongX ? maxX() : maxZ();
+		int b0 = alongX ? minZ() : minX();
+		int b1 = alongX ? maxZ() : maxX();
+		int pa = alongX ? feet.getX() : feet.getZ();
+		int pb = alongX ? feet.getZ() : feet.getX();
+		boolean aForward = Math.abs(pa - a0) <= Math.abs(pa - a1);
+		boolean bForward = Math.abs(pb - b0) <= Math.abs(pb - b1);
+		int rows = b1 - b0 + 1;
+		int len = a1 - a0 + 1;
+		for (int r = 0; r < rows; r++) {
+			int b = bForward ? b0 + r : b1 - r;
+			boolean fwd = (r % 2 == 0) == aForward;
+			for (int i = 0; i < len; i++) {
+				int a = fwd ? a0 + i : a1 - i;
+				order.add(alongX ? new int[]{a, b} : new int[]{b, a});
+			}
+		}
 	}
 
 	private static int status() {
@@ -157,6 +192,7 @@ public class AreaMinerClient implements ClientModInitializer {
 		} else {
 			msg("Area " + sizeX() + " x " + sizeZ() + " x " + sizeY() + " from Y=" + minY()
 				+ "  State: " + (running ? "RUNNING" : "idle")
+				+ (running ? "  Column " + Math.min(orderIdx + 1, order.size()) + "/" + order.size() : "")
 				+ "  Auto-aim: " + (lookAt ? "ON" : "OFF")
 				+ "  Auto-walk: " + (walkEnabled ? "ON" : "OFF"));
 		}
@@ -227,45 +263,52 @@ public class AreaMinerClient implements ClientModInitializer {
 			return true;
 		}
 
-		// ---- mining
-		if (target != null && (!inRegion(target) || !isMinable(lv, target) || !inReach(p, target))) {
+		// ---- mining, column by column
+		if (target != null && (!inRegion(target) || !isMinable(lv, target))) {
 			target = null;
 		}
 
 		if (target == null) {
-			if (idle > 0) {
-				idle--;
-				return false;
-			}
-			BlockPos best = findTarget(p, lv);
-			if (best == null) {
-				if (!walkEnabled) {
-					if (anyRemaining(lv)) {
-						idle = 20;
-						p.sendOverlayMessage(Component.literal("No block in reach - move to another spot"));
-					} else {
-						stop("Done! The area is clear.");
-					}
+			plans = 0;
+			BlockPos next = nextTarget(lv);
+			if (next == null) {
+				if (anyRemaining(lv) && sweeps < 3) {
+					sweeps++; // something fell back (sand/gravel): sweep again
+					orderIdx = 0;
 					return false;
 				}
-				List<BlockPos> route = findPath(p, lv);
-				if (route == null) {
-					if (anyRemaining(lv)) {
-						stop("Remaining blocks can't be reached. Clear a path by hand and /amine start again.");
-					} else {
-						stop("Done! The area is clear.");
-					}
-					return false;
+				if (anyRemaining(lv)) {
+					stop("Finished, but a few blocks are left. Run /amine start again.");
+				} else {
+					stop("Done! The area is clear.");
 				}
-				path = route;
-				stuckTicks = 0;
 				return false;
 			}
-			target = best;
-			failedWalks = 0;
-			selectTool(p, lv.getBlockState(target));
+			target = next;
 		}
 
+		if (!inReach(p, target)) {
+			if (!walkEnabled) {
+				p.sendOverlayMessage(Component.literal("Next block is out of reach - move closer"));
+				return false;
+			}
+			if (++plans > 4) {
+				stop("Stopped: can't get in reach of the next block.");
+				return false;
+			}
+			List<BlockPos> route = findPathTo(p, lv, target);
+			if (route == null) {
+				stop("Can't reach the next block (" + target.getX() + " " + target.getY() + " " + target.getZ()
+					+ "). Clear a path by hand and /amine start again.");
+				return false;
+			}
+			path = route;
+			stuckTicks = 0;
+			return false;
+		}
+
+		failedWalks = 0;
+		selectTool(p, lv.getBlockState(target));
 		if (lookAt) face(p, target);
 
 		double ex = p.getX() - (target.getX() + 0.5);
@@ -279,40 +322,18 @@ public class AreaMinerClient implements ClientModInitializer {
 
 	// ----------------------------------------------------------------- targeting
 
-	/** Lowest layer first, exposed blocks first, then nearest. */
-	private static BlockPos findTarget(LocalPlayer p, ClientLevel lv) {
-		double r = reachR(p);
-		double ex = p.getX(), ey = p.getEyeY(), ez = p.getZ();
-		int cx = (int) Math.floor(ex), cz = (int) Math.floor(ez);
-		int x0 = Math.max(minX(), cx - 5), x1 = Math.min(maxX(), cx + 5);
-		int z0 = Math.max(minZ(), cz - 5), z1 = Math.min(maxZ(), cz + 5);
-
+	/** First column (in snake order) that still has a block; lowest block in it first. */
+	private static BlockPos nextTarget(ClientLevel lv) {
 		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-		BlockPos best = null;
-		double bestDist = Double.MAX_VALUE;
-		boolean bestExposed = false;
-
-		for (int y = minY(); y <= maxY(); y++) {
-			if (best != null && y > best.getY()) break; // lower layer always wins
-			for (int x = x0; x <= x1; x++) {
-				for (int z = z0; z <= z1; z++) {
-					m.set(x, y, z);
-					if (!within(ex, ey, ez, x, y, z, r)) continue;
-					if (!isMinable(lv, m) || touchesLava(lv, m)) continue;
-					double d = distSq(ex, ey, ez, x, y, z);
-					boolean exposed = exposed(lv, m);
-					boolean better = best == null
-						|| (exposed && !bestExposed)
-						|| (exposed == bestExposed && d < bestDist);
-					if (better) {
-						best = m.immutable();
-						bestDist = d;
-						bestExposed = exposed;
-					}
-				}
+		while (orderIdx < order.size()) {
+			int[] c = order.get(orderIdx);
+			for (int y = minY(); y <= maxY(); y++) {
+				m.set(c[0], y, c[1]);
+				if (isMinable(lv, m) && !touchesLava(lv, m)) return m.immutable();
 			}
+			orderIdx++;
 		}
-		return best;
+		return null;
 	}
 
 	private static boolean anyRemaining(ClientLevel lv) {
@@ -330,8 +351,8 @@ public class AreaMinerClient implements ClientModInitializer {
 
 	// ------------------------------------------------------------------- walking
 
-	/** BFS over walkable floor cells to the nearest cell that has a block in reach. */
-	private static List<BlockPos> findPath(LocalPlayer p, ClientLevel lv) {
+	/** BFS over walkable floor cells to the nearest cell from which the goal block is in reach. */
+	private static List<BlockPos> findPathTo(LocalPlayer p, ClientLevel lv, BlockPos goal) {
 		int w = sizeX(), d = sizeZ();
 		int sx = p.blockPosition().getX(), sz = p.blockPosition().getZ();
 		if (sx < minX() || sx > maxX() || sz < minZ() || sz > maxZ()) return null;
@@ -348,14 +369,16 @@ public class AreaMinerClient implements ClientModInitializer {
 		while (!queue.isEmpty()) {
 			int cur = queue.poll();
 			int cx = minX() + cur / d, cz = minZ() + cur % d;
-			if (cur != start && hasTargetFrom(lv, cx, cz, r)) {
+			if (within(cx + 0.5, minY() + EYE_HEIGHT, cz + 0.5, goal.getX(), goal.getY(), goal.getZ(), r)) {
 				List<BlockPos> out = new ArrayList<>();
 				int idx = cur;
-				while (idx != start) {
-					out.add(new BlockPos(minX() + idx / d, minY(), minZ() + idx % d));
+				out.add(new BlockPos(cx, minY(), cz));
+				while (prev[idx] >= 0) {
 					idx = prev[idx];
+					out.add(new BlockPos(minX() + idx / d, minY(), minZ() + idx % d));
 				}
 				Collections.reverse(out);
+				if (out.size() > 1) out.remove(0); // drop the cell we are already in
 				return out;
 			}
 			for (int[] dir : dirs) {
@@ -369,21 +392,6 @@ public class AreaMinerClient implements ClientModInitializer {
 			}
 		}
 		return null;
-	}
-
-	private static boolean hasTargetFrom(ClientLevel lv, int cx, int cz, double r) {
-		double ex = cx + 0.5, ey = minY() + EYE_HEIGHT, ez = cz + 0.5;
-		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-		for (int x = Math.max(minX(), cx - 5); x <= Math.min(maxX(), cx + 5); x++) {
-			for (int z = Math.max(minZ(), cz - 5); z <= Math.min(maxZ(), cz + 5); z++) {
-				for (int y = minY(); y <= maxY(); y++) {
-					if (!within(ex, ey, ez, x, y, z, r)) continue;
-					m.set(x, y, z);
-					if (isMinable(lv, m) && !touchesLava(lv, m)) return true;
-				}
-			}
-		}
-		return false;
 	}
 
 	/** Feet + head cells are free to walk through and there is a solid floor below. */
@@ -423,21 +431,14 @@ public class AreaMinerClient implements ClientModInitializer {
 		return false;
 	}
 
-	private static boolean exposed(ClientLevel lv, BlockPos pos) {
-		for (Direction d : Direction.values()) {
-			if (!lv.getBlockState(pos.relative(d)).canOcclude()) return true;
-		}
-		return false;
-	}
-
 	// ----------------------------------------------------------------- distances
 
 	private static double reachR(LocalPlayer p) {
-		return Math.min(p.blockInteractionRange(), 4.5) - 0.15;
+		return Math.min(p.blockInteractionRange(), 4.5) - 0.05;
 	}
 
 	private static boolean inReach(LocalPlayer p, BlockPos pos) {
-		return within(p.getX(), p.getEyeY(), p.getZ(), pos.getX(), pos.getY(), pos.getZ(), reachR(p) + 0.2);
+		return within(p.getX(), p.getEyeY(), p.getZ(), pos.getX(), pos.getY(), pos.getZ(), reachR(p) + 0.1);
 	}
 
 	/** Distance from the eye to the closest point of the block's cube. */
@@ -500,4 +501,4 @@ public class AreaMinerClient implements ClientModInitializer {
 		LocalPlayer p = Minecraft.getInstance().player;
 		if (p != null) p.sendSystemMessage(Component.literal("[AutoMiner] " + text));
 	}
-				  }
+			}
